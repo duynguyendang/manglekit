@@ -77,6 +77,23 @@ halt("Req", "bad_rule", "T1") :- op("Req"), !auth("Req", X).
 	assert.Contains(t, errOut.String(), "ungrounded")
 }
 
+// Policies in this repo carry % comment headers; the linter must accept
+// them (and must not strip % inside string literals).
+func TestLint_HandlesPercentComments(t *testing.T) {
+	policySrc := `
+% POLICY HEADER -- everything after % is a comment
+% deny(R, "this comment is not code") :- bogus(R).
+Decl op(R). % trailing comment
+
+halt("Req", "100% blocked", "T1") :- op("Req"). % another comment
+`
+	issues, err := LintPolicy(policySrc)
+	require.NoError(t, err)
+	for _, issue := range issues {
+		assert.NotContains(t, issue.Message, "bogus")
+	}
+}
+
 func TestLint_NegatedWildcardWarning(t *testing.T) {
 	policySrc := `
 Decl auth(R, User).

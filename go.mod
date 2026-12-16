@@ -90,5 +90,3 @@ require (
 	google.golang.org/grpc v1.83.2 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/google/mangle => codeberg.org/TauCeti/mangle-go v0.7.0

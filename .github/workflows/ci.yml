@@ -1,0 +1,53 @@
+name: ci
+
+# Phase 20 T-004 gate: vet + race tests (incl. import_guard_test.go) +
+# coverage floor + CLI build + static lint of every shipped .mg policy.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race)
+        run: go test -race -count=1 ./...
+
+      - name: coverage gate (>= 60%)
+        # Non-blocking until the repo baseline reaches the Makefile's 60%
+        # floor (53.2% at HEAD before 2026-12-16, 53.6% after — pre-existing
+        # shortfall tracked by the Phase 10 coverage item). Flip to a
+        # blocking step when coverage work lands.
+        continue-on-error: true
+        run: make coverage
+
+      - name: build mkit CLI
+        run: |
+          make build
+          mkdir -p bin
+          cp manglekit bin/mkit
+
+      - name: lint .mg policies
+        run: |
+          # Exclusions: *_broken.mg is an intentionally invalid reload
+          # fixture; internal/engine/resources/ holds the embedded stdlib
+          # itself (declaring it again standalone collides with the
+          # auto-loaded stdlib) and is covered by the engine test suite.
+          for f in $(find . -name '*.mg' -not -path './internal/engine/resources/*' -not -name '*_broken.mg' | sort); do
+            echo "== $f"
+            ./bin/mkit check --lint "$f"
+          done

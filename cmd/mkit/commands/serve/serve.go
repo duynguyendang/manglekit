@@ -3,13 +3,18 @@ package serve
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,9 +29,15 @@ import (
 
 var (
 	port       string
+	host       string
 	policyPath string
 	mcpConfig  string
+	authToken  string
 )
+
+// maxRequestBodyBytes caps sidecar request bodies at 1 MiB. Oversized
+// requests are rejected with HTTP 413 before JSON decoding.
+const maxRequestBodyBytes = 1 << 20
 
 var serveCmd = &cobra.Command{
 	Use:   "serve",
@@ -41,7 +52,12 @@ Endpoints:
   GET  /v1/openapi.json  OpenAPI 3.1 wire specification
 
 Exit codes follow the mkit contract: runtime failures return exit 3
-(serve never exits 1 — policy denies are answered as HTTP 403).`,
+(serve never exits 1 — policy denies are answered as HTTP 403).
+
+The server binds to 127.0.0.1 by default (--host), caps request bodies
+at 1 MiB (HTTP 413), and when --auth-token / MKIT_AUTH_TOKEN is set,
+requires a constant-time-compared Bearer token on every endpoint except
+GET /v1/health (401 otherwise).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runServer(cmd.Context())
 	},
@@ -49,6 +65,8 @@ Exit codes follow the mkit contract: runtime failures return exit 3
 
 func AddCommands(root *cobra.Command) {
 	serveCmd.Flags().StringVarP(&port, "port", "p", "8080", "Port to listen on")
+	serveCmd.Flags().StringVar(&host, "host", "127.0.0.1", "Host/interface to bind (default loopback only)")
+	serveCmd.Flags().StringVar(&authToken, "auth-token", "", "Bearer token required on all endpoints except /v1/health (or set MKIT_AUTH_TOKEN)")
 	serveCmd.Flags().StringVarP(&policyPath, "policy", "f", "", "Path to the Datalog policy file")
 	serveCmd.Flags().StringVarP(&mcpConfig, "mcp", "m", "", "Path to MCP configuration file (JSON array of MCP servers; discovered tools are registered as policy-supervised actions)")
 	root.AddCommand(serveCmd)
@@ -71,6 +89,76 @@ type ServerState struct {
 	Client     *sdk.Client
 	PolicyPath string
 	PolicyHash atomic.Value // string
+	// AuthToken, when non-empty, requires a matching Bearer token on
+	// every endpoint except GET /v1/health. Empty falls back to the
+	// --auth-token flag value, then MKIT_AUTH_TOKEN.
+	AuthToken string
+}
+
+// resolveAuthToken returns the effective Bearer token: explicit state,
+// then the --auth-token flag, then the MKIT_AUTH_TOKEN environment variable.
+func (s *ServerState) resolveAuthToken() string {
+	if s.AuthToken != "" {
+		return s.AuthToken
+	}
+	if authToken != "" {
+		return authToken
+	}
+	return os.Getenv("MKIT_AUTH_TOKEN")
+}
+
+// newHTTPServer builds the sidecar HTTP server with conservative timeouts
+// so slow-loris / hung clients cannot pin connections indefinitely.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+// bearerAuthMiddleware requires a constant-time-compared Bearer token.
+// GET /v1/health is exempt (liveness probe); every other endpoint,
+// including /v1/openapi.json and the legacy root POST /, is protected.
+func bearerAuthMiddleware(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" && r.Method == http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := ""
+		if h := r.Header.Get("Authorization"); len(h) > len("Bearer ") && h[:len("Bearer ")] == "Bearer " {
+			got = h[len("Bearer "):]
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="manglekit"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// readLimitedBody reads the full request body under the 1 MiB cap.
+// It writes the HTTP error response itself and reports the status
+// (0 = ok, 413 = too large, 400 = read failure).
+func readLimitedBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	defer r.Body.Close()
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return nil, http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		return nil, http.StatusBadRequest
+	}
+	return body, 0
 }
 
 func (s *ServerState) GetPolicyHash() string {
@@ -153,10 +241,7 @@ func runServer(ctx context.Context) error {
 		}()
 	}
 
-	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: createHandlerWithState(state),
-	}
+	srv := newHTTPServer(net.JoinHostPort(host, port), createHandlerWithState(state))
 
 	go func() {
 		<-ctx.Done()
@@ -165,7 +250,7 @@ func runServer(ctx context.Context) error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	fmt.Printf("Manglekit HTTP Sidecar listening on :%s (policy_hash: %s)\n", port, state.GetPolicyHash())
+	fmt.Printf("Manglekit HTTP Sidecar listening on %s (policy_hash: %s)\n", srv.Addr, state.GetPolicyHash())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("server failed: %w", err)
 	}
@@ -252,15 +337,21 @@ func createHandlerWithState(state *ServerState) http.Handler {
 		})
 	})
 
-	// GET /v1/policy
+	// GET /v1/policy — basename only: never leak the absolute server path.
 	mux.HandleFunc("/v1/policy", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		policyName := ""
+		if state.PolicyPath != "" {
+			// Normalize both separators so Windows-style absolute
+			// paths cannot leak their directory on any host OS.
+			policyName = path.Base(strings.ReplaceAll(state.PolicyPath, `\`, "/"))
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(PolicyResponse{
-			PolicyPath: state.PolicyPath,
+			PolicyPath: policyName,
 			PolicyHash: state.GetPolicyHash(),
 		})
 	})
@@ -281,8 +372,12 @@ func createHandlerWithState(state *ServerState) http.Handler {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		body, status := readLimitedBody(w, r)
+		if status != 0 {
+			return
+		}
 		var req ExplainRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(body, &req); err != nil {
 			http.Error(w, "Invalid JSON body", http.StatusBadRequest)
 			return
 		}
@@ -291,7 +386,8 @@ func createHandlerWithState(state *ServerState) http.Handler {
 		}
 		expl, err := state.Client.Explain(r.Context(), req.Query, req.Facts)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("Explain failed: %v", err), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "explain failed: %v\n", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -309,9 +405,38 @@ func createHandlerWithState(state *ServerState) http.Handler {
 			return
 		}
 
+		body, status := readLimitedBody(w, r)
+		if status != 0 {
+			return
+		}
+
+		// Primary wire contract: AssessRequest {action, payload, facts,
+		// security_labels, metadata}, mapped onto core.Envelope.
+		// Legacy clients POSTing a raw core.Envelope JSON document
+		// ({"data": ..., "id": ..., "metadata": ...}) keep working via
+		// the fallback decode below.
 		var envelope core.Envelope
-		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+		var actionName string
+		var areq AssessRequest
+		if err := json.Unmarshal(body, &areq); err == nil && areq.Action != "" {
+			actionName = areq.Action
+			envelope = core.Envelope{
+				ID:             uuid.New(),
+				Payload:        areq.Payload,
+				Metadata:       areq.Metadata,
+				SecurityLabels: areq.SecurityLabels,
+				Facts:          append([]string{}, areq.Facts...),
+			}
+			// Surface the requested action as action_operation/2 so
+			// policies gated on it fire on the sidecar (steering)
+			// path, not only on direct named-action execution.
+			envelope.Facts = append(envelope.Facts,
+				fmt.Sprintf("action_operation(%q, %q).", core.EntityInput, actionName))
+		} else if err := json.Unmarshal(body, &envelope); err != nil {
 			http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+			return
+		} else if envelope.Payload == nil && len(envelope.Facts) == 0 && len(envelope.Metadata) == 0 {
+			http.Error(w, "action is required", http.StatusBadRequest)
 			return
 		}
 
@@ -353,11 +478,22 @@ func createHandlerWithState(state *ServerState) http.Handler {
 					reasons = append(reasons, err.Error())
 				}
 
-				// Try to enrich with derivation proof tree
+				// Reuse the derivation already captured on the deny
+				// error (matched rule text) instead of re-evaluating.
+				// Only fall back to Explain — with the full request
+				// facts (including the injected action_operation fact),
+				// never a partial set — when no trail text is available.
 				proofTree := ""
-				explFacts := append([]string{}, envelope.Facts...)
-				if expl, explErr := state.Client.Explain(r.Context(), `halt("Req", Reason, Tier)`, explFacts); explErr == nil {
-					proofTree = expl.String()
+				if errors.As(err, &pve) && pve.MatchedRule != "" {
+					proofTree = pve.MatchedRule
+				} else if errors.As(err, &alignErr) && alignErr.MatchedRule != "" {
+					proofTree = alignErr.MatchedRule
+				}
+				if proofTree == "" {
+					explFacts := append([]string{}, envelope.Facts...)
+					if expl, explErr := state.Client.Explain(r.Context(), `halt("Req", Reason, Tier)`, explFacts); explErr == nil {
+						proofTree = expl.String()
+					}
 				}
 
 				resp := DenyResponse{
@@ -373,7 +509,8 @@ func createHandlerWithState(state *ServerState) http.Handler {
 				return
 			}
 
-			http.Error(w, fmt.Sprintf("Internal Server Error: %v", err), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "assess failed: %v\n", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
 
@@ -404,6 +541,7 @@ func createHandlerWithState(state *ServerState) http.Handler {
 			Decision:   "ALLOW",
 			DecisionID: envelope.ID.String(),
 			PolicyHash: policyHash,
+			Action:     actionName,
 			Payload:    result.Payload,
 			Metadata:   result.Metadata,
 		}
@@ -413,6 +551,9 @@ func createHandlerWithState(state *ServerState) http.Handler {
 	mux.HandleFunc("/v1/assess", assessHandler)
 	mux.HandleFunc("/", assessHandler)
 
+	if token := state.resolveAuthToken(); token != "" {
+		return bearerAuthMiddleware(token, mux)
+	}
 	return mux
 }
 

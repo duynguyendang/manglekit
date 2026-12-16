@@ -212,26 +212,29 @@ Every evaluation produces a `core.ProofBundle` with deterministic JSON serializa
 
 ```json
 {
+  "decision_id": "7f3a2c1e-9b04-4c8d-a51f-2e6b8d0a1234",
   "policy_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "evaluated_at": "2026-11-11T05:30:00Z",
-  "decision": {
-    "action_name": "process_refund",
-    "phase": "pre-check",
-    "decision_id": "dec_01j7xyz...",
-    "allowed": false,
-    "halt_tier": "T1",
-    "halt_reason": "refund exceeds limit without manager approval"
-  },
-  "facts": [
-    "action_operation(\"Req\", \"process_refund\")",
-    "amount_cents(\"Req\", 150000)"
-  ],
-  "explain": {
+  "timestamp": "2026-11-11T05:30:00Z",
+  "action_name": "process_refund",
+  "outcome": "HALT",
+  "tier": "T1",
+  "explanation": {
     "query": "halt(\"Req\", Reason, Tier)",
-    "tree": "halt(\"Req\",\"refund exceeds limit without manager approval\",\"T1\")...\n"
+    "outcome": true,
+    "derivations": [
+      {
+        "fact": "halt(\"Req\", \"refund exceeds limit without manager approval\", \"T1\")",
+        "rule": "halt(\"Req\", \"refund exceeds limit without manager approval\", \"T1\") :- action_operation(\"Req\", \"process_refund\"), amount_cents(\"Req\", A), :gt(A, 100000).",
+        "predicate": "halt",
+        "tier": "T1",
+        "via": "rule"
+      }
+    ]
   }
 }
 ```
+
+The JSON shape above mirrors `core.ProofBundle` exactly (flat struct, `core/explain.go`). Note on terminology: `policy_hash` is a SHA-256 **content integrity hash / fingerprint** of the active policy — it proves *which* policy produced a decision, but it is not an asymmetric cryptographic signature (Ed25519 signing of proof bundles is tracked as future work in Phase 16 *Verifiability*).
 
 Audit bundles can be reconstructed and verified offline with `core.ProofBundleFromJSON(data)`.
 
@@ -284,7 +287,7 @@ MangleKit provides a comprehensive CLI for testing, static verification, evaluat
 | `mkit test <fixture.yaml>` | Run declarative unit test fixtures against Datalog policies |
 | `mkit check <policy.mg>` | Statically lint and verify policies (syntax, undefined predicates, stratified negation) |
 | `mkit eval -p <policy.mg> -q <query>` | Interactively evaluate Datalog queries with custom facts |
-| `mkit serve --policy <policy.mg>` | Launch HTTP sidecar with `/v1/assess` and `/v1/explain` REST endpoints |
+| `mkit serve --policy <policy.mg>` | Launch HTTP sidecar with `/v1/assess` and `/v1/explain` REST endpoints (loopback bind by default; `--host`, `--auth-token`/`MKIT_AUTH_TOKEN` for Bearer auth) |
 | `mkit skill new <name>` | Scaffold a new supervised skill package from templates |
 
 ---
@@ -294,8 +297,12 @@ MangleKit provides a comprehensive CLI for testing, static verification, evaluat
 For Python, TypeScript, and foreign runtimes, MangleKit runs as a standalone sidecar service:
 
 ```bash
-# Start the HTTP policy gate
+# Start the HTTP policy gate (binds 127.0.0.1 by default)
 mkit serve --port 8080 --policy policy.mg
+
+# Optionally require Bearer auth on every endpoint except GET /v1/health
+MKIT_AUTH_TOKEN=... mkit serve --port 8080 --policy policy.mg
+# ...or pass --auth-token explicitly. Request bodies are capped at 1 MiB (HTTP 413).
 ```
 
 Send tool-call intent to `/v1/assess` before executing it in your agent runtime. Decisions are returned with decision IDs, SHA-256 policy fingerprints, and complete derivation trees.

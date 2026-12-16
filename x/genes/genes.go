@@ -8,8 +8,11 @@
 //     (the old genome parameter is gone). Applying a gene means compiling
 //     it to Datalog source and loading it as policy — auditable, diffable,
 //     reloadable, rollback-able like any other policy change.
-//   - Integrity: gene rules are SHA-256 signed over their canonical form;
-//     compilation refuses tampered or unsigned genes by default.
+//   - Integrity: gene rules carry a SHA-256 integrity hash (content
+//     fingerprint) over their canonical form — a tamper-evidence digest,
+//     NOT an asymmetric cryptographic signature (Ed25519 signing is
+//     deferred to Phase 16 Verifiability); compilation refuses tampered
+//     or unsigned genes by default.
 //   - Promotion: genes carrying hard tiers (T0/T1, which can BLOCK) are
 //     refused unless the caller passes WithAllowHardTiers — modeling the
 //     human-review step that promotes learned (advisory T2/T3) rules into
@@ -39,9 +42,10 @@ type Gene struct {
 	Intents []string `yaml:"intents"`
 	// Rules is self-contained Datalog source (facts and/or rules).
 	Rules string `yaml:"rules"`
-	// Signature is the SHA-256 over the canonical form (see Sign).
+	// Signature is the SHA-256 integrity hash over the canonical form
+	// (see Sign). It is a content fingerprint, not an asymmetric signature.
 	Signature [32]byte `yaml:"-"`
-	// Signed records whether a signature was produced/verified.
+	// Signed records whether an integrity hash was produced/verified.
 	Signed bool `yaml:"-"`
 }
 
@@ -56,14 +60,16 @@ func (g Gene) canonical() []byte {
 	return h.Sum(nil) // digest of the canonical preamble — see Sign
 }
 
-// Sign computes and attaches the integrity signature.
+// Sign computes and attaches the SHA-256 integrity hash (content
+// fingerprint) over the gene's canonical form. Tampering with any covered
+// field changes the hash and fails Verify.
 func (g *Gene) Sign() {
 	// Double-hash: g.canonical() is already a digest of the fields.
 	g.Signature = sha256.Sum256(g.canonical())
 	g.Signed = true
 }
 
-// SignatureHex returns the hex-encoded signature (manifest representation).
+// SignatureHex returns the hex-encoded integrity hash (manifest representation).
 func (g Gene) SignatureHex() string { return hex.EncodeToString(g.Signature[:]) }
 
 // SetSignatureHex parses a hex signature into the gene.
@@ -77,7 +83,8 @@ func (g *Gene) SetSignatureHex(s string) error {
 	return nil
 }
 
-// Verify recomputes the signature over the current field values.
+// Verify recomputes the integrity hash over the current field values and
+// compares it with the stored digest.
 func (g Gene) Verify() error {
 	if !g.Signed {
 		return fmt.Errorf("gene %q is unsigned", g.Name)

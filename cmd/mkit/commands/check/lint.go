@@ -27,7 +27,7 @@ type LintIssue struct {
 // 2. Wildcard variables in negated atoms.
 // 3. Unreachable/dead rules referencing predicates that are never declared or derived.
 func LintPolicy(content string) ([]LintIssue, error) {
-	unit, err := parse.Unit(strings.NewReader(content))
+	unit, err := parse.Unit(strings.NewReader(stripComments(content)))
 	if err != nil {
 		return nil, fmt.Errorf("parse error: %w", err)
 	}
@@ -98,6 +98,35 @@ func LintPolicy(content string) ([]LintIssue, error) {
 	}
 
 	return issues, nil
+}
+
+// stripComments removes % line comments (and // comments) outside string
+// literals, mirroring the engine's cleanSource preprocessing. Without it,
+// parse.Unit rejects every policy file that carries comments — the normal
+// header style of this repo's .mg files — even though LoadPolicy accepts
+// them, so `mkit check --lint` could never pass on real policies.
+func stripComments(raw string) string {
+	raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+	for li, ln := range lines {
+		inQuote := false
+		for i := 0; i < len(ln); i++ {
+			c := ln[i]
+			if c == '"' && (i == 0 || ln[i-1] != '\\') {
+				inQuote = !inQuote
+				continue
+			}
+			if inQuote {
+				continue
+			}
+			if c == '%' || (c == '/' && i+1 < len(ln) && ln[i+1] == '/') {
+				lines[li] = ln[:i]
+				break
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func isKnownOrStandardPredicate(sym string) bool {

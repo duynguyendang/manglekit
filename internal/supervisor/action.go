@@ -76,6 +76,7 @@ func (g *SupervisedAction) ExecuteInternal(ctx context.Context, intent domain.In
 
 	res, err := g.verifier.VerifyAtoms(ctx, atoms)
 	if err != nil {
+		g.emitAuditRecord(ctx, core.PhasePreCheck, actionName, core.AuditOutcomeHalt, decisionID, policyHash, "", "supervisor.verifier_error", []string{err.Error()}, nil)
 		return domain.Envelope{}, &core.SupervisorError{Reason: err}
 	}
 
@@ -84,7 +85,9 @@ func (g *SupervisedAction) ExecuteInternal(ctx context.Context, intent domain.In
 	// ensuring the trail stays on the call stack, not on a shared object.
 	preFlightTrail := res.Trail
 
-	if !res.Pass && (res.ViolationTier == domain.Tier0Kernel || res.ViolationTier == domain.Tier1Admin) {
+	// Fail-closed default: block on any non-pass result whose tier is not
+	// explicitly advisory (Tier2AI/Tier3User). Unknown/empty tiers block.
+	if !res.Pass && res.ViolationTier != domain.Tier2AI && res.ViolationTier != domain.Tier3User {
 		tierName := coreTierName(res.ViolationTier)
 		g.emitAuditRecord(ctx, core.PhasePreCheck, actionName, core.AuditOutcomeHalt, decisionID, policyHash, tierName, res.ConflictPath, []string{res.ConflictPath}, res.Trail)
 
@@ -148,6 +151,7 @@ func (g *SupervisedAction) ExecuteInternal(ctx context.Context, intent domain.In
 		// silently passing it through (ADR-001; enforcement contract).
 		res, err := g.verifier.VerifyAtoms(postCtx, outAtoms)
 		if err != nil {
+			g.emitAuditRecord(ctx, core.PhasePostCheck, actionName, core.AuditOutcomeHalt, decisionID, policyHash, "", "supervisor.verifier_error", []string{err.Error()}, nil)
 			return domain.Envelope{}, &core.SupervisorError{
 				Reason: fmt.Errorf("post-check (Reflect) verifier error: %w", err),
 			}
@@ -157,7 +161,9 @@ func (g *SupervisedAction) ExecuteInternal(ctx context.Context, intent domain.In
 			// Tier-2/3 (playbook/user) rules are advisory — they do not
 			// block. Unknown/absent tiers block (fail-closed default).
 			// Verifier errors above always block (ADR-001).
-			if res.ViolationTier == domain.Tier0Kernel || res.ViolationTier == domain.Tier1Admin {
+			// Fail-closed default: block unless the tier is explicitly
+			// advisory (Tier2AI/Tier3User); unknown/empty tiers block.
+			if res.ViolationTier != domain.Tier2AI && res.ViolationTier != domain.Tier3User {
 				tierName := coreTierName(res.ViolationTier)
 				g.emitAuditRecord(ctx, core.PhasePostCheck, actionName, core.AuditOutcomeHalt, decisionID, policyHash, tierName, res.ConflictPath, []string{res.ConflictPath}, res.Trail)
 
@@ -257,6 +263,9 @@ func (g *SupervisedAction) flattenToQuads(subjectID string, v any) []domain.Quad
 	typ := val.Type()
 	for i := 0; i < val.NumField(); i++ {
 		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		tag := field.Tag.Get("mangle")
 		if tag == "" {
 			continue
