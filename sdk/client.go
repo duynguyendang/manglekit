@@ -287,6 +287,23 @@ func (c *Client) RegisterAction(name string, action core.Action) {
 	}
 }
 
+// HasAction reports whether an action is registered under name in the
+// client's dynamic registry. Consumers that multiplex named-action
+// execution with direct policy assessment (e.g. the mkit serve sidecar)
+// use it to pick the dispatch path without probing Execute.
+func (c *Client) HasAction(name string) bool {
+	c.registryLock.RLock()
+	defer c.registryLock.RUnlock()
+	_, ok := c.registry[name]
+	return ok
+}
+
+// SteeringEnabled reports whether policy-driven routing (route/retry via
+// Client.Execute) was enabled with WithSteeringEnabled.
+func (c *Client) SteeringEnabled() bool {
+	return c.steeringEnabled
+}
+
 // RegisterSupervised is the one-liner for the most common setup pattern:
 // it wraps act in the Zero-Trust gatekeeper (Supervise) and registers the
 // supervised action under name, so it is immediately callable via

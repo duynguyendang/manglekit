@@ -307,6 +307,8 @@ MKIT_AUTH_TOKEN=... mkit serve --port 8080 --policy policy.mg
 
 Send tool-call intent to `/v1/assess` before executing it in your agent runtime. Decisions are returned with decision IDs, SHA-256 policy fingerprints, and complete derivation trees.
 
+No Go handler or routing rules are required: with only a policy file loaded, `/v1/assess` evaluates the request directly against the gate (pure policy sidecar). A JSON `payload` is flattened into `json_*` facts (e.g. `json_num("Req", "amount_cents", A)`), `action` becomes `action_operation("Req", "<action>")`, and `facts`/`metadata`/`security_labels` are injected as usual — so policies like `halt("Req", "refund too large", "T1") :- action_operation("Req", "process_refund"), json_num("Req", "amount_cents", A), :gt(A, 100000).` work from Python/TypeScript unchanged. Actions registered in-process (e.g. MCP tools via `--mcp`) are executed under supervision instead of pure assessment.
+
 ---
 
 ## Contributing & Development

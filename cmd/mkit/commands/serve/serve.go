@@ -130,7 +130,7 @@ func bearerAuthMiddleware(token string, next http.Handler) http.Handler {
 			return
 		}
 		got := ""
-		if h := r.Header.Get("Authorization"); len(h) > len("Bearer ") && h[:len("Bearer ")] == "Bearer " {
+		if h := r.Header.Get("Authorization"); len(h) > len("Bearer ") && strings.EqualFold(h[:len("Bearer ")], "Bearer ") {
 			got = h[len("Bearer "):]
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
@@ -320,6 +320,172 @@ func createHandler(client *sdk.Client) http.HandlerFunc {
 	}
 }
 
+// pureDecisionTier resolves the blocking tier of a pure-assess HALT
+// decision from its audit trail. Advisory (true) only when every matched
+// rule carries an explicit T2/T3 tier; unknown/empty tiers and missing
+// trails block fail-closed as T1.
+func pureDecisionTier(decision core.Decision) (string, bool) {
+	if decision.AuditTrail == nil || len(decision.AuditTrail.MatchedRules) == 0 {
+		return "T1", false
+	}
+	worstRank := 99
+	worstTier := "T1"
+	advisory := true
+	for _, rule := range decision.AuditTrail.MatchedRules {
+		rank := 1
+		tierName := string(rule.Tier)
+		switch rule.Tier {
+		case core.TierT0_Axiom:
+			rank = 0
+		case core.TierT1_Governance:
+			rank = 1
+		case core.TierT2_Playbook:
+			rank = 2
+		case core.TierT3_User:
+			rank = 3
+		default:
+			// Unknown/empty tier: fail closed, reported as T1.
+			rank = 1
+			tierName = "T1"
+		}
+		if rank < worstRank {
+			worstRank = rank
+			worstTier = tierName
+		}
+		if rank < 2 {
+			advisory = false
+		}
+	}
+	return worstTier, advisory
+}
+
+// emitPureAudit records a pure-assess outcome on the client's AuditSink
+// (if any) without ever altering the gate outcome.
+func emitPureAudit(ctx context.Context, state *ServerState, envelope core.Envelope, actionName, policyHash, outcome, tier, ruleID string, reasons []string, trail *core.AuditTrail) {
+	if state == nil || state.Client == nil {
+		return
+	}
+	sink := state.Client.AuditSink()
+	if sink == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil && state.Client.Logger() != nil {
+			state.Client.Logger().Warn("audit sink panicked", "panic", r)
+		}
+	}()
+	var expl *core.Explanation
+	if trail != nil {
+		expl = trail.ToExplanation()
+	}
+	var proofBundle *core.ProofBundle
+	if expl != nil || outcome == core.AuditOutcomeHalt {
+		proofBundle = &core.ProofBundle{
+			DecisionID:  envelope.ID.String(),
+			PolicyHash:  policyHash,
+			Timestamp:   time.Now().UTC(),
+			ActionName:  actionName,
+			Outcome:     outcome,
+			Tier:        tier,
+			Explanation: expl,
+		}
+	}
+	rec := core.AuditRecord{
+		Phase:       core.PhasePreCheck,
+		ActionName:  actionName,
+		Outcome:     outcome,
+		DecisionID:  envelope.ID.String(),
+		PolicyHash:  policyHash,
+		Timestamp:   time.Now().UTC().Format(time.RFC3339),
+		Tier:        tier,
+		RuleID:      ruleID,
+		Reasons:     reasons,
+		ProofBundle: proofBundle,
+	}
+	if err := sink.Record(ctx, rec); err != nil && state.Client.Logger() != nil {
+		state.Client.Logger().Warn("audit sink record failed", "error", err)
+	}
+}
+
+// assessPurePolicy evaluates an envelope directly against the policy
+// engine (no Go action execution, no steering/routing required) for
+// pure sidecar deployments. It returns exactly one of:
+//   - (allowResult, nil, nil)  — proceed or advisory T2/T3 halt
+//   - (zero, deny, nil)         — blocking halt; deny is ready to encode as 403
+//   - (zero, nil, err)          — engine failure; caller logs + 500 generic
+func assessPurePolicy(ctx context.Context, state *ServerState, envelope core.Envelope, actionName, policyHash string) (core.Envelope, *DenyResponse, error) {
+	if state == nil || state.Client == nil || state.Client.Engine() == nil {
+		return core.Envelope{}, nil, fmt.Errorf("policy engine not initialized")
+	}
+
+	allowResult := func() core.Envelope {
+		result := envelope
+		result.Metadata = make(map[string]any, len(envelope.Metadata)+1)
+		for k, v := range envelope.Metadata {
+			result.Metadata[k] = v
+		}
+		result.SetMeta(core.KeyDecision, core.DecisionProceed)
+		return result
+	}
+
+	decision, err := state.Client.Engine().AssessPlan(ctx, envelope)
+	if err != nil {
+		return core.Envelope{}, nil, err
+	}
+
+	if decision.Outcome != core.DecisionHalt {
+		emitPureAudit(ctx, state, envelope, actionName, policyHash, core.AuditOutcomeAllow, "", "", nil, decision.AuditTrail)
+		return allowResult(), nil, nil
+	}
+
+	tier, advisory := pureDecisionTier(decision)
+	reasons := append([]string{}, decision.Reasons...)
+	if len(reasons) == 0 {
+		reasons = []string{"Execution halted by policy"}
+	}
+	ruleID := ""
+	if decision.Meta != nil {
+		ruleID = decision.Meta["rule_id"]
+	}
+	proofTree := ""
+	if decision.AuditTrail != nil && len(decision.AuditTrail.MatchedRules) > 0 {
+		if ruleID == "" {
+			ruleID = decision.AuditTrail.MatchedRules[0].Definition
+		}
+		if expl := decision.AuditTrail.ToExplanation(); expl != nil {
+			proofTree = expl.String()
+		}
+	}
+
+	emitPureAudit(ctx, state, envelope, actionName, policyHash, core.AuditOutcomeHalt, tier, ruleID, reasons, decision.AuditTrail)
+
+	if advisory {
+		if lg := state.Client.Logger(); lg != nil {
+			lg.Warn("pure-assess advisory halt (T2/T3)", "tier", tier, "action", actionName)
+		}
+		return allowResult(), nil, nil
+	}
+
+	if proofTree == "" {
+		// Fall back to Explain with the full request facts (including
+		// the injected action_operation fact), never a partial set.
+		if expl, explErr := state.Client.Explain(ctx, `halt("Req", Reason, Tier)`, envelope.Facts); explErr == nil {
+			proofTree = expl.String()
+		}
+	}
+
+	deny := &DenyResponse{
+		Decision:   core.DecisionHalt,
+		DecisionID: envelope.ID.String(),
+		PolicyHash: policyHash,
+		RuleID:     ruleID,
+		Tier:       tier,
+		Reasons:    reasons,
+		ProofTree:  proofTree,
+	}
+	return core.Envelope{}, deny, nil
+}
+
 func createHandlerWithState(state *ServerState) http.Handler {
 	mux := http.NewServeMux()
 
@@ -410,15 +576,36 @@ func createHandlerWithState(state *ServerState) http.Handler {
 			return
 		}
 
-		// Primary wire contract: AssessRequest {action, payload, facts,
-		// security_labels, metadata}, mapped onto core.Envelope.
-		// Legacy clients POSTing a raw core.Envelope JSON document
-		// ({"data": ..., "id": ..., "metadata": ...}) keep working via
-		// the fallback decode below.
+		// Wire contracts, disambiguated by top-level JSON keys:
+		//   - AssessRequest {action, payload, facts, security_labels,
+		//     metadata}: key "action" or "payload" present (and no
+		//     legacy "data"). "action" is required — a payload without
+		//     it is a client bug, never a silent legacy decode (which
+		//     would drop "payload" because core.Envelope tags it "data").
+		//   - Legacy raw core.Envelope JSON {"data": ..., "id": ...}:
+		//     key "data" or "id" present.
 		var envelope core.Envelope
 		var actionName string
-		var areq AssessRequest
-		if err := json.Unmarshal(body, &areq); err == nil && areq.Action != "" {
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal(body, &keys); err != nil {
+			http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		_, hasAction := keys["action"]
+		_, hasPayload := keys["payload"]
+		_, hasData := keys["data"]
+		_, hasID := keys["id"]
+		switch {
+		case (hasAction || hasPayload) && !hasData:
+			var areq AssessRequest
+			if err := json.Unmarshal(body, &areq); err != nil {
+				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(areq.Action) == "" {
+				http.Error(w, "action is required", http.StatusBadRequest)
+				return
+			}
 			actionName = areq.Action
 			envelope = core.Envelope{
 				ID:             uuid.New(),
@@ -427,15 +614,25 @@ func createHandlerWithState(state *ServerState) http.Handler {
 				SecurityLabels: areq.SecurityLabels,
 				Facts:          append([]string{}, areq.Facts...),
 			}
+			if areq.Payload != nil {
+				// JSON payloads flatten via json_* predicates
+				// (Flatten), matching std.mg declarations.
+				envelope.ContentType = core.TypeJSON
+			}
 			// Surface the requested action as action_operation/2 so
-			// policies gated on it fire on the sidecar (steering)
-			// path, not only on direct named-action execution.
+			// policies gated on it fire on every dispatch path.
 			envelope.Facts = append(envelope.Facts,
 				fmt.Sprintf("action_operation(%q, %q).", core.EntityInput, actionName))
-		} else if err := json.Unmarshal(body, &envelope); err != nil {
-			http.Error(w, "Invalid JSON body", http.StatusBadRequest)
-			return
-		} else if envelope.Payload == nil && len(envelope.Facts) == 0 && len(envelope.Metadata) == 0 {
+		case hasData || hasID:
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			if envelope.Payload == nil && len(envelope.Facts) == 0 && len(envelope.Metadata) == 0 {
+				http.Error(w, "action is required", http.StatusBadRequest)
+				return
+			}
+		default:
 			http.Error(w, "action is required", http.StatusBadRequest)
 			return
 		}
@@ -447,8 +644,33 @@ func createHandlerWithState(state *ServerState) http.Handler {
 			envelope.ID = uuid.New()
 		}
 
-		result, err := state.Client.Execute(r.Context(), envelope)
 		policyHash := state.GetPolicyHash()
+
+		// Three-way dispatch:
+		//   - Registered action     -> ExecuteByName (supervised execution)
+		//   - Pure policy sidecar   -> AssessPlan direct engine evaluation
+		//   - Legacy steering       -> Client.Execute (steering-routed)
+		// A pure sidecar deployment (no Go actions registered, no route
+		// rules) must never reach Client.Execute: runServer does not
+		// enable steering, and Execute would 500 even if it did.
+		var result core.Envelope
+		var err error
+		var pureDeny *DenyResponse
+		switch {
+		case actionName != "" && state.Client.HasAction(actionName):
+			result, err = state.Client.ExecuteByName(r.Context(), actionName, envelope)
+		case actionName != "" || !state.Client.SteeringEnabled():
+			result, pureDeny, err = assessPurePolicy(r.Context(), state, envelope, actionName, policyHash)
+		default:
+			result, err = state.Client.Execute(r.Context(), envelope)
+		}
+
+		if pureDeny != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(pureDeny)
+			return
+		}
 
 		if err != nil {
 			if core.IsPolicyViolationError(err) || core.IsAlignmentError(err) {

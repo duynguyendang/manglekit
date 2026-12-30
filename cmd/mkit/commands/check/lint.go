@@ -111,13 +111,26 @@ func stripComments(raw string) string {
 	lines := strings.Split(raw, "\n")
 	for li, ln := range lines {
 		inQuote := false
+		escaped := false
 		for i := 0; i < len(ln); i++ {
 			c := ln[i]
-			if c == '"' && (i == 0 || ln[i-1] != '\\') {
-				inQuote = !inQuote
+			if inQuote {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					inQuote = false
+				}
 				continue
 			}
-			if inQuote {
+			if c == '"' {
+				inQuote = true
+				escaped = false
 				continue
 			}
 			if c == '%' || (c == '/' && i+1 < len(ln) && ln[i+1] == '/') {

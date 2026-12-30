@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -586,4 +587,291 @@ func TestServe_DefaultHostIsLoopback(t *testing.T) {
 		t.Errorf("timeouts must be configured (5s/15s/30s/60s), got header=%v read=%v write=%v idle=%v",
 			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout)
 	}
+}
+
+// startServeTestServer loads policy (when non-empty) into client and
+// serves it with the given bearer token ("" = no auth).
+func startServeTestServer(t *testing.T, client *sdk.Client, policy, token string) *httptest.Server {
+	t.Helper()
+	ctx := context.Background()
+	if policy != "" {
+		if err := client.Engine().LoadPolicy(ctx, policy); err != nil {
+			t.Fatalf("load policy: %v", err)
+		}
+	}
+	state := &ServerState{Client: client, AuthToken: token}
+	state.SetPolicyHash("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	server := httptest.NewServer(createHandlerWithState(state))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// newPureServeTestServer mirrors runServer's real client construction:
+// no WithSteeringEnabled and no registered Go actions — a pure policy
+// sidecar as deployed via `mkit serve --policy policy.mg`.
+func newPureServeTestServer(t *testing.T, policy string) *httptest.Server {
+	t.Helper()
+	client, err := sdk.NewClient(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	return startServeTestServer(t, client, policy, "")
+}
+
+// A pure sidecar (no steering, no route rules, no registered actions)
+// must answer ALLOW/HALT from policy alone — never HTTP 500.
+func TestServe_PureSidecarWithoutSteering(t *testing.T) {
+	server := newPureServeTestServer(t, `
+	Decl amount_cents(S, V).
+	halt("Req", "refund exceeds limit", "T1") :- action_operation("Req", "process_refund"), amount_cents("Req", A), :gt(A, 100000).
+	`)
+
+	t.Run("deny", func(t *testing.T) {
+		raw := `{"action":"process_refund","payload":{"amount_cents":150000},"facts":["amount_cents(\"Req\", 150000)."]}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403, got %d", resp.StatusCode)
+		}
+		var d DenyResponse
+		if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Decision != core.DecisionHalt || d.Tier != "T1" {
+			t.Fatalf("want HALT/T1, got %+v", d)
+		}
+		if !strings.Contains(strings.Join(d.Reasons, " ")+" "+d.ProofTree, "refund exceeds limit") {
+			t.Fatalf("expected refund-limit reason/proof, got reasons=%v proof=%q", d.Reasons, d.ProofTree)
+		}
+	})
+
+	t.Run("allow", func(t *testing.T) {
+		raw := `{"action":"process_refund","payload":{"amount_cents":500},"facts":["amount_cents(\"Req\", 500)."]}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+		var a AssessResponse
+		if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
+			t.Fatal(err)
+		}
+		if a.Decision != "ALLOW" || a.Action != "process_refund" {
+			t.Fatalf("want ALLOW/process_refund, got %+v", a)
+		}
+	})
+}
+
+// AssessRequest payloads are JSON: with ContentType=TypeJSON the engine
+// flattens them to json_num/json_str facts, so a policy can read the
+// payload directly without the caller duplicating it in "facts".
+func TestServe_PureSidecar_JSONPayloadFlattening(t *testing.T) {
+	server := newPureServeTestServer(t, `
+	halt("Req", "json refund too large", "T1") :- json_num("Req", "amount_cents", A), :gt(A, 100000).
+	`)
+
+	t.Run("deny from payload alone", func(t *testing.T) {
+		raw := `{"action":"process_refund","payload":{"amount_cents":150000}}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403, got %d", resp.StatusCode)
+		}
+		var d DenyResponse
+		if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(d.Reasons, " ")+" "+d.ProofTree, "json refund too large") {
+			t.Fatalf("expected json_num-derived deny, got reasons=%v proof=%q", d.Reasons, d.ProofTree)
+		}
+	})
+
+	t.Run("allow under limit", func(t *testing.T) {
+		raw := `{"action":"process_refund","payload":{"amount_cents":500}}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+	})
+}
+
+// Registered actions dispatch via ExecuteByName even when steering is
+// disabled, so MCP-tool deployments work through `mkit serve --mcp`.
+func TestServe_RegisteredActionExecutesWithoutSteering(t *testing.T) {
+	client, err := sdk.NewClient(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	client.RegisterSupervised("dummy_action", &DummyAction{})
+	server := startServeTestServer(t, client, `
+	halt("Req", "blocked by policy", "T1") :- meta("block", "true").
+	`, "")
+
+	t.Run("allow executes inner action", func(t *testing.T) {
+		raw := `{"action":"dummy_action","payload":{"foo":"bar"}}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+		var a AssessResponse
+		if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
+			t.Fatal(err)
+		}
+		if a.Decision != "ALLOW" || a.Action != "dummy_action" {
+			t.Fatalf("want ALLOW/dummy_action, got %+v", a)
+		}
+		if a.Metadata["state"] != "done" {
+			t.Fatalf("expected inner action to run (metadata state=done), got metadata=%v", a.Metadata)
+		}
+	})
+
+	t.Run("deny blocks in pre-check", func(t *testing.T) {
+		raw := `{"action":"dummy_action","payload":{"foo":"bar"},"metadata":{"block":"true"}}`
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403, got %d", resp.StatusCode)
+		}
+		var d DenyResponse
+		if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(d.Reasons, " ")+" "+d.ProofTree, "blocked by policy") {
+			t.Fatalf("expected blocked-by-policy reason, got reasons=%v proof=%q", d.Reasons, d.ProofTree)
+		}
+	})
+}
+
+// A payload-bearing request without "action" is a client bug: it must
+// be rejected 400, never decoded as a legacy envelope (which would
+// silently drop "payload" because Envelope tags it "data").
+func TestServe_AssessRequestMissingActionWithPayloadReturns400(t *testing.T) {
+	server := newPureServeTestServer(t, `
+	Decl amount_cents(S, V).
+	halt("Req", "refund exceeds limit", "T1") :- amount_cents("Req", A), :gt(A, 100000).
+	`)
+	raw := `{"payload":{"amount":150000},"facts":["amount_cents(\"Req\", 150000)."]}`
+	resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", resp.StatusCode)
+	}
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "action is required") {
+		t.Fatalf("want 'action is required' body, got %q", buf.String())
+	}
+}
+
+// RFC 6750 scheme names are case-insensitive: "bearer" must authenticate.
+func TestServe_AuthTokenCaseInsensitiveBearer(t *testing.T) {
+	server := newServeTestServer(t, "s3cr3t-token")
+	raw := `{"action":"process_refund","payload":{"amount_cents":500},"facts":["amount_cents(\"Req\", 500)."],"metadata":{"state":"init"}}`
+
+	doAssess := func(auth string) int {
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/assess", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", auth)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := doAssess("bearer s3cr3t-token"); got != http.StatusOK {
+		t.Errorf("lowercase bearer: want 200, got %d", got)
+	}
+	if got := doAssess("BEARER s3cr3t-token"); got != http.StatusOK {
+		t.Errorf("uppercase BEARER: want 200, got %d", got)
+	}
+	if got := doAssess("bearer wrong-token"); got != http.StatusUnauthorized {
+		t.Errorf("lowercase bearer wrong token: want 401, got %d", got)
+	}
+}
+
+// Pure-assess tier semantics mirror the supervisor: explicit T2/T3
+// halts are advisory (200), T0/T1 and tierless halts block (403).
+func TestServe_PureSidecar_AdvisoryTierAllows(t *testing.T) {
+	server := newPureServeTestServer(t, `
+	halt("Req", "advisory warning", "T2") :- action_operation("Req", "process_refund"), meta("warn", "true").
+	halt("Req", "hard block", "T1") :- action_operation("Req", "process_refund"), meta("block", "true").
+	halt("Req", "tierless block") :- action_operation("Req", "process_refund"), meta("tierless", "true").
+	`)
+
+	post := func(t *testing.T, raw string) (*http.Response, []byte) {
+		t.Helper()
+		resp, err := http.Post(server.URL+"/v1/assess", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, body
+	}
+
+	t.Run("T2 advisory allows", func(t *testing.T) {
+		resp, _ := post(t, `{"action":"process_refund","payload":{},"metadata":{"warn":"true"}}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200 advisory ALLOW, got %d", resp.StatusCode)
+		}
+	})
+	t.Run("T1 blocks", func(t *testing.T) {
+		resp, body := post(t, `{"action":"process_refund","payload":{},"metadata":{"block":"true"}}`)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403, got %d (%s)", resp.StatusCode, body)
+		}
+		var d DenyResponse
+		if err := json.Unmarshal(body, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Tier != "T1" {
+			t.Fatalf("want tier T1, got %+v", d)
+		}
+	})
+	t.Run("tierless blocks fail-closed as T1", func(t *testing.T) {
+		resp, body := post(t, `{"action":"process_refund","payload":{},"metadata":{"tierless":"true"}}`)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403, got %d (%s)", resp.StatusCode, body)
+		}
+		var d DenyResponse
+		if err := json.Unmarshal(body, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Tier != "T1" {
+			t.Fatalf("want tierless reported as T1, got %+v", d)
+		}
+	})
 }

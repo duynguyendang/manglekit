@@ -94,6 +94,27 @@ halt("Req", "100% blocked", "T1") :- op("Req"). % another comment
 	}
 }
 
+// A string literal ending in an escaped backslash ("C:\\") must close
+// the quote so a following % comment is still stripped; an escaped
+// quote inside a string must not end it (a % inside stays literal).
+func TestLint_EscapedBackslashBeforeQuoteAndComment(t *testing.T) {
+	src := "Decl op(R).\n" +
+		"halt(\"Req\", \"C:\\\\\", \"T1\") :- op(\"Req\"). % trailing comment\n" +
+		"halt(\"Req\", \"a\\\"b % keep\", \"T1\") :- op(\"Req\"). % drop this\n"
+	got := stripComments(src)
+	assert.Contains(t, got, `"C:\\"`)
+	assert.NotContains(t, got, "trailing comment")
+	assert.Contains(t, got, `% keep`)
+	assert.NotContains(t, got, "drop this")
+
+	// End-to-end: LintPolicy parses the escaped-backslash literal and
+	// the trailing comment no longer breaks parsing.
+	policySrc := "Decl op(R).\n" +
+		"halt(\"Req\", \"C:\\\\\", \"T1\") :- op(\"Req\"). % trailing comment\n"
+	_, err := LintPolicy(policySrc)
+	require.NoError(t, err)
+}
+
 func TestLint_NegatedWildcardWarning(t *testing.T) {
 	policySrc := `
 Decl auth(R, User).
