@@ -3,7 +3,7 @@ module github.com/duynguyendang/manglekit
 go 1.25.1
 
 require (
-	codeberg.org/TauCeti/mangle-go v0.7.0
+	codeberg.org/TauCeti/mangle-go v0.8.0
 	github.com/cayleygraph/quad v1.3.0
 	github.com/dgraph-io/badger/v4 v4.9.1
 	github.com/firebase/genkit/go v1.14.0
@@ -53,7 +53,7 @@ require (
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
-	github.com/klauspost/compress v1.19.1 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/mark3labs/mcp-go v0.32.0 // indirect
 	github.com/mbleigh/raymond v0.0.0-20250414171441-6b3a58ab9e0a // indirect
 	github.com/pb33f/ordered-map/v2 v2.3.1 // indirect
