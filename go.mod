@@ -3,7 +3,7 @@ module github.com/duynguyendang/manglekit
 go 1.25.1
 
 require (
-	codeberg.org/TauCeti/mangle-go v0.8.0
+	codeberg.org/TauCeti/mangle-go v0.7.0
 	github.com/cayleygraph/quad v1.3.0
 	github.com/dgraph-io/badger/v4 v4.9.1
 	github.com/firebase/genkit/go v1.14.0
