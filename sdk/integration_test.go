@@ -293,3 +293,93 @@ func TestPreCheckProceedWithNoMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, executed)
 }
+
+// TestPreCheckTierlessHaltNotMaskedByAdvisoryT2 is the fail-open
+// regression: when a T2 advisory rule also fires, an untiered blocking
+// halt/2 (and deny/2 alias) must still block the supervised action.
+func TestPreCheckTierlessHaltNotMaskedByAdvisoryT2(t *testing.T) {
+	policy := `
+halt("Req", "Production deployments require approval") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("target_env", "production"),
+    !meta("has_approval", "true").
+
+halt("Req", "deploy without canary rollout is discouraged by the release playbook", "T2") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("has_canary", "false").
+`
+	for _, tc := range []struct {
+		name string
+		pol  string
+	}{
+		{"halt/2", policy},
+		{"deny/2 alias", `
+deny("Req", "Production deployments require approval") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("target_env", "production"),
+    !meta("has_approval", "true").
+
+deny("Req", "deploy without canary rollout is discouraged by the release playbook", "T2") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("has_canary", "false").
+`},
+		{"halt/1 legacy", `
+halt("Req") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("target_env", "production"),
+    !meta("has_approval", "true").
+
+halt("Req", "deploy without canary rollout is discouraged by the release playbook", "T2") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("has_canary", "false").
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eval, err := engine.New()
+			require.NoError(t, err)
+			require.NoError(t, eval.LoadPolicy(context.Background(), tc.pol))
+
+			executed := false
+			inner := function.New("kubectl_deploy", func(_ context.Context, _ string) (string, error) {
+				executed = true
+				return "ok", nil
+			})
+			sv := supervisor.NewSupervisedActionFromSDK(inner, eval, core.NopLogger{})
+
+			env := core.NewEnvelope("payload")
+			env.Metadata["target_env"] = "production"
+			env.Metadata["has_canary"] = "false"
+
+			_, err = sv.Execute(context.Background(), env)
+			require.Error(t, err, "tierless blocking halt must not be masked by T2 warning")
+			require.True(t, core.IsPolicyViolationError(err), "expected PolicyViolationError, got %v", err)
+			require.False(t, executed, "inner action must not execute")
+		})
+	}
+}
+
+// TestPreCheckAdvisoryT2AloneAllows verifies explicit T2-only rules remain
+// advisory (no over-blocking after the fail-closed tier ordering fix).
+func TestPreCheckAdvisoryT2AloneAllows(t *testing.T) {
+	eval, err := engine.New()
+	require.NoError(t, err)
+	policy := `
+halt("Req", "deploy without canary rollout is discouraged by the release playbook", "T2") :-
+    action_operation("Req", "kubectl_deploy"),
+    meta("has_canary", "false").
+`
+	require.NoError(t, eval.LoadPolicy(context.Background(), policy))
+
+	executed := false
+	inner := function.New("kubectl_deploy", func(_ context.Context, _ string) (string, error) {
+		executed = true
+		return "ok", nil
+	})
+	sv := supervisor.NewSupervisedActionFromSDK(inner, eval, core.NopLogger{})
+
+	env := core.NewEnvelope("payload")
+	env.Metadata["has_canary"] = "false"
+	_, err = sv.Execute(context.Background(), env)
+	require.NoError(t, err, "explicit T2-only rule must remain advisory")
+	require.True(t, executed)
+}

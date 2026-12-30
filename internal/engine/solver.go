@@ -718,8 +718,11 @@ func (e *PolicyEngine) reflectInternal(ctx context.Context, actionMeta core.Acti
 	return output, nil
 }
 
-// tierPriority returns the priority of a tier (lower = more authoritative).
-// A T0 axiom always outranks a T3 user rule regardless of predicate order.
+// tierPriority returns the priority of a tier (lower = more authoritative /
+// more blocking). T0/T1 are the explicit hard tiers; unknown/empty and
+// unrecognized tiers are the fail-closed governance default (Tier1Admin in
+// the supervisor) and MUST outrank explicit advisory T2/T3 halts, otherwise
+// a warning rule would mask a tierless blocking halt.
 func tierPriority(tier core.Tier) int {
 	switch tier {
 	case core.TierT0_Axiom:
@@ -727,17 +730,18 @@ func tierPriority(tier core.Tier) int {
 	case core.TierT1_Governance:
 		return 1
 	case core.TierT2_Playbook:
-		return 2
-	case core.TierT3_User:
 		return 3
-	default:
+	case core.TierT3_User:
 		return 4
+	default:
+		return 2
 	}
 }
 
 var (
 	queryHalt3Sym         = ast.NewQuery(ast.PredicateSym{Symbol: core.PredHalt, Arity: 3})
 	queryHalt2Sym         = ast.NewQuery(ast.PredicateSym{Symbol: core.PredHalt, Arity: 2})
+	queryHalt1Sym         = ast.NewQuery(ast.PredicateSym{Symbol: core.PredHalt, Arity: 1})
 	queryViolationRuleSym = ast.NewQuery(ast.PredicateSym{Symbol: "violation_rule", Arity: 1})
 	queryViolationMsgSym  = ast.NewQuery(ast.PredicateSym{Symbol: core.PredViolation, Arity: 1})
 )
@@ -800,14 +804,18 @@ func (e *PolicyEngine) evaluateGateWithTrail(ctx context.Context, actionName str
 
 	// 6. Run Query — Tier-Aware Resolution
 	//
-	// Strategy: Evaluate the working store once, then inspect halt(Entity, Reason, Tier)
-	// (arity 3) first, halt(Entity, Reason) (arity 2) second, and halt(Entity) (arity 1)
-	// third directly on the evaluated store without re-parsing query strings.
+	// Strategy: Evaluate the working store once, then collect ALL halt forms
+	// directly from the evaluated store: halt(Entity, Reason, Tier) (arity 3),
+	// halt(Entity, Reason) (arity 2, also the deny/2 alias from std.mg), and
+	// the legacy halt(Entity) / deny(Entity) form (arity 1). Every form is
+	// collected before resolving the tier — an explicit advisory T2/T3 halt/3
+	// must never mask an untiered blocking halt/2 or halt/1 (fail-closed).
 	var violationMsg, ruleID string
 
 	type haltMatch struct {
 		reason string
 		tier   core.Tier
+		legacy bool // arity-1 halt(Entity) / deny(Entity)
 	}
 
 	var matches []haltMatch
@@ -847,20 +855,44 @@ func (e *PolicyEngine) evaluateGateWithTrail(ctx context.Context, actionName str
 		return nil
 	})
 
-	// Step 6b: If no arity-3 matches, query arity-2 form for backward compat.
-	if len(matches) == 0 {
-		_ = workingStore.GetFacts(queryHalt2Sym, func(factAtom ast.Atom) error {
-			if len(factAtom.Args) != 2 || !factAtom.Args[0].Equals(entityTerm) {
-				return nil
-			}
-			if reason, rErr := constantToString(factAtom.Args[1]); rErr == nil {
-				matches = append(matches, haltMatch{reason: reason, tier: core.TierUnknown})
+	// Step 6b: Query arity-2 form: halt(Entity, Reason), including the
+	// deny(Entity, Reason) alias via std.mg. Collected unconditionally.
+	_ = workingStore.GetFacts(queryHalt2Sym, func(factAtom ast.Atom) error {
+		if len(factAtom.Args) != 2 || !factAtom.Args[0].Equals(entityTerm) {
+			return nil
+		}
+		if reason, rErr := constantToString(factAtom.Args[1]); rErr == nil {
+			matches = append(matches, haltMatch{reason: reason, tier: core.TierUnknown})
+		}
+		return nil
+	})
+
+	// Step 6c: Query arity-1 legacy form: halt(Entity) / deny(Entity).
+	// Collected unconditionally, even when halt/3 or halt/2 matches exist.
+	// Its message comes from violation_msg/1 when present.
+	halt1 := false
+	_ = workingStore.GetFacts(queryHalt1Sym, func(factAtom ast.Atom) error {
+		if len(factAtom.Args) == 1 && factAtom.Args[0].Equals(entityTerm) {
+			halt1 = true
+			return ErrSolutionFound
+		}
+		return nil
+	})
+	if halt1 {
+		_ = workingStore.GetFacts(queryViolationMsgSym, func(factAtom ast.Atom) error {
+			if len(factAtom.Args) == 1 {
+				if msg, rErr := constantToString(factAtom.Args[0]); rErr == nil {
+					violationMsg = msg
+					return ErrSolutionFound
+				}
 			}
 			return nil
 		})
+		matches = append(matches, haltMatch{reason: violationMsg, tier: core.TierUnknown, legacy: true})
 	}
 
-	// Resolve by tier: pick the match with the highest-priority tier
+	// Resolve by tier: pick the match with the highest-priority (most
+	// blocking) tier. Blocking tiers (T0/T1/unknown) outrank advisory T2/T3.
 	if len(matches) > 0 {
 		best := matches[0]
 		for _, m := range matches[1:] {
@@ -881,15 +913,21 @@ func (e *PolicyEngine) evaluateGateWithTrail(ctx context.Context, actionName str
 			return nil
 		})
 
+		matchDefinition := func(m haltMatch) string {
+			if m.legacy {
+				return fmt.Sprintf("%s(\"%s\")", core.PredHalt, entityID)
+			}
+			return fmt.Sprintf("halt(\"%s\", \"%s\", \"%s\")", entityID, m.reason, m.tier)
+		}
+
 		if !isNopLogger(e.logger) {
 			e.logger.Debug("gate violation detected", "action", actionName, "msg", violationMsg, "rule_id", ruleID, "tier", best.tier, "matches", len(matches))
 		}
 
-		// Build audit trail from the collected matches.
+		// Build audit trail from all collected matches.
 		trail := core.NewAuditTrail("manglekit-engine", fmt.Sprintf("halt(\"%s\", ...)", entityID))
 		for _, m := range matches {
-			trail.AddRule("halt", fmt.Sprintf("halt(\"%s\", \"%s\", \"%s\")", entityID, m.reason, m.tier),
-				getSourceFileForPredicate("halt"), "halt", m.tier, nil)
+			trail.AddRule("halt", matchDefinition(m), getSourceFileForPredicate("halt"), "halt", m.tier, nil)
 		}
 		trail.MatchedCount = len(matches)
 
@@ -897,43 +935,8 @@ func (e *PolicyEngine) evaluateGateWithTrail(ctx context.Context, actionName str
 			Message:     violationMsg,
 			RuleID:      ruleID,
 			ActionName:  actionName,
-			MatchedRule: fmt.Sprintf("halt(\"%s\", \"%s\", \"%s\")", entityID, best.reason, best.tier),
+			MatchedRule: matchDefinition(best),
 			Tier:        best.tier,
-		}
-	}
-
-	// Priority 2: deny(Entity) / halt(Entity) (Backward Compatibility)
-	halt1Atom := ast.NewAtom(core.PredHalt, entityTerm)
-	if workingStore.Contains(halt1Atom) {
-		_ = workingStore.GetFacts(queryViolationMsgSym, func(factAtom ast.Atom) error {
-			if len(factAtom.Args) == 1 {
-				if msg, rErr := constantToString(factAtom.Args[0]); rErr == nil {
-					violationMsg = msg
-					return ErrSolutionFound
-				}
-			}
-			return nil
-		})
-
-		_ = workingStore.GetFacts(queryViolationRuleSym, func(factAtom ast.Atom) error {
-			if len(factAtom.Args) == 1 {
-				if id, rErr := constantToString(factAtom.Args[0]); rErr == nil {
-					ruleID = id
-					return ErrSolutionFound
-				}
-			}
-			return nil
-		})
-
-		if !isNopLogger(e.logger) {
-			e.logger.Debug("gate violation detected (deny)", "action", actionName, "msg", violationMsg, "rule_id", ruleID)
-		}
-		return nil, &core.AlignmentError{
-			Message:     violationMsg,
-			RuleID:      ruleID,
-			ActionName:  actionName,
-			MatchedRule: fmt.Sprintf("%s(\"%s\")", core.PredHalt, entityID),
-			Tier:        core.TierUnknown,
 		}
 	}
 

@@ -129,6 +129,80 @@ halt("Req", "T1 governance halt", "T1").
 	}
 }
 
+// TestTierAwareSolver_BlockingHaltsOutrankAdvisoryTier verifies that a
+// tierless/legacy blocking halt is never masked by a matching advisory
+// T2/T3 halt/3 rule (fail-open regression). All three halt arities must be
+// collected before resolving the winning tier.
+func TestTierAwareSolver_BlockingHaltsOutrankAdvisoryTier(t *testing.T) {
+	tests := []struct {
+		name         string
+		blockingRule string
+		wantMsg      string
+	}{
+		{"halt/2", `halt("Req", "untiered halt block").`, "untiered halt block"},
+		{"deny/2 alias", `deny("Req", "deny two block").`, "deny two block"},
+		{"halt/1 legacy", `halt("Req").`, ""},
+		{"deny/1 alias", `deny("Req").`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine, err := New()
+			if err != nil {
+				t.Fatalf("failed to create engine: %v", err)
+			}
+
+			policy := tt.blockingRule + "\n" + `halt("Req", "advisory T2 warning", "T2").`
+			if err := engine.runtime.AddPolicy(context.Background(), policy); err != nil {
+				t.Fatalf("failed to load rule: %v", err)
+			}
+
+			input := core.NewEnvelope(map[string]string{"action": "test"})
+			err = engine.Assess(context.Background(), core.ActionMetadata{Name: "test"}, input)
+			if !core.IsAlignmentError(err) {
+				t.Fatalf("expected alignment error from %s + T2, got %v", tt.name, err)
+			}
+			var alignErr *core.AlignmentError
+			if !errors.As(err, &alignErr) {
+				t.Fatalf("expected *core.AlignmentError, got %T", err)
+			}
+			if alignErr.Tier != core.TierUnknown {
+				t.Errorf("Tier = %q, want %q (blocking default, not T2 advisory)", alignErr.Tier, core.TierUnknown)
+			}
+			if tt.wantMsg != "" && alignErr.Message != tt.wantMsg {
+				t.Errorf("Message = %q, want %q", alignErr.Message, tt.wantMsg)
+			}
+			if alignErr.Message == "advisory T2 warning" {
+				t.Error("advisory T2 rule must not win over blocking halt")
+			}
+		})
+	}
+}
+
+// TestTierAwareSolver_AdvisoryTierAloneStillFires verifies that explicit
+// T2/T3 halts still resolve to an advisory tier when no blocking halt matches.
+func TestTierAwareSolver_AdvisoryTierAloneStillFires(t *testing.T) {
+	engine, err := New()
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	rule := `halt("Req", "advisory T2 warning", "T2").`
+	if err := engine.runtime.AddPolicy(context.Background(), rule); err != nil {
+		t.Fatalf("failed to load rule: %v", err)
+	}
+	input := core.NewEnvelope(map[string]string{"action": "test"})
+	err = engine.Assess(context.Background(), core.ActionMetadata{Name: "test"}, input)
+	if !core.IsAlignmentError(err) {
+		t.Fatal("expected alignment error")
+	}
+	var alignErr *core.AlignmentError
+	if !errors.As(err, &alignErr) {
+		t.Fatal("expected *core.AlignmentError")
+	}
+	if alignErr.Tier != core.TierT2_Playbook {
+		t.Errorf("Tier = %q, want T2", alignErr.Tier)
+	}
+}
+
 // TestTierPriorityOrdering verifies the tier priority ordering.
 func TestTierPriorityOrdering(t *testing.T) {
 	tests := []struct {
@@ -138,9 +212,9 @@ func TestTierPriorityOrdering(t *testing.T) {
 	}{
 		{"T0 axiom", core.TierT0_Axiom, 0},
 		{"T1 governance", core.TierT1_Governance, 1},
-		{"T2 playbook", core.TierT2_Playbook, 2},
-		{"T3 user", core.TierT3_User, 3},
-		{"unknown", core.TierUnknown, 4},
+		{"unknown/tierless blocking default", core.TierUnknown, 2},
+		{"T2 playbook advisory", core.TierT2_Playbook, 3},
+		{"T3 user advisory", core.TierT3_User, 4},
 	}
 
 	for _, tt := range tests {
@@ -154,6 +228,12 @@ func TestTierPriorityOrdering(t *testing.T) {
 
 	if tierPriority(core.TierT0_Axiom) >= tierPriority(core.TierT3_User) {
 		t.Error("T0 should outrank T3")
+	}
+	if tierPriority(core.TierT1_Governance) >= tierPriority(core.TierT2_Playbook) {
+		t.Error("T1 should outrank T2")
+	}
+	if tierPriority(core.TierUnknown) >= tierPriority(core.TierT2_Playbook) {
+		t.Error("tierless/unknown blocking default should outrank advisory T2")
 	}
 }
 
