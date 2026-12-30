@@ -61,14 +61,74 @@ type FixtureSuite struct {
 }
 
 // TestCase represents an individual policy assertion.
+//
+// Two spellings are accepted for the assertion:
+//   - compact/legacy: expect: "halt" | "deny" | "allow" | "pass"
+//     with expected_reason / expected_tier
+//   - README style: expect_halt: true|false with expect_reason_contains / expect_tier
 type TestCase struct {
-	Name           string   `yaml:"name" json:"name"`
-	Action         string   `yaml:"action,omitempty" json:"action,omitempty"`
-	Facts          []string `yaml:"facts" json:"facts"`
-	Query          string   `yaml:"query,omitempty" json:"query,omitempty"`
-	Expect         string   `yaml:"expect" json:"expect"` // "halt", "deny", "allow", "pass"
-	ExpectedReason string   `yaml:"expected_reason,omitempty" json:"expected_reason,omitempty"`
-	ExpectedTier   string   `yaml:"expected_tier,omitempty" json:"expected_tier,omitempty"`
+	Name                 string   `yaml:"name" json:"name"`
+	Action               string   `yaml:"action,omitempty" json:"action,omitempty"`
+	Facts                []string `yaml:"facts" json:"facts"`
+	Query                string   `yaml:"query,omitempty" json:"query,omitempty"`
+	Expect               string   `yaml:"expect,omitempty" json:"expect,omitempty"` // "halt", "deny", "allow", "pass"
+	ExpectHalt           *bool    `yaml:"expect_halt,omitempty" json:"expect_halt,omitempty"`
+	ExpectedReason       string   `yaml:"expected_reason,omitempty" json:"expected_reason,omitempty"`
+	ExpectReasonContains string   `yaml:"expect_reason_contains,omitempty" json:"expect_reason_contains,omitempty"`
+	ExpectedTier         string   `yaml:"expected_tier,omitempty" json:"expected_tier,omitempty"`
+	ExpectTier           string   `yaml:"expect_tier,omitempty" json:"expect_tier,omitempty"`
+}
+
+// resolveExpectation interprets both supported fixture spellings. A fixture
+// without a valid assertion is rejected instead of silently defaulting to
+// "allow" (which lets a broken expect_halt fixture pass when no rule fires).
+func resolveExpectation(tc TestCase) (bool, error) {
+	var fromExpect *bool
+	if strings.TrimSpace(tc.Expect) != "" {
+		switch strings.ToLower(strings.TrimSpace(tc.Expect)) {
+		case "halt", "deny":
+			v := true
+			fromExpect = &v
+		case "allow", "pass":
+			v := false
+			fromExpect = &v
+		default:
+			return false, fmt.Errorf("invalid expect value %q (want halt, deny, allow, or pass)", tc.Expect)
+		}
+	}
+	if tc.ExpectHalt != nil {
+		if fromExpect != nil && *fromExpect != *tc.ExpectHalt {
+			return false, fmt.Errorf("conflicting assertions: expect=%q vs expect_halt=%v", tc.Expect, *tc.ExpectHalt)
+		}
+		return *tc.ExpectHalt, nil
+	}
+	if fromExpect == nil {
+		return false, fmt.Errorf("missing assertion: set expect_halt (true/false) or expect (halt/deny/allow/pass)")
+	}
+	return *fromExpect, nil
+}
+
+// expectedTier resolves expected_tier / expect_tier.
+func expectedTier(tc TestCase) (string, error) {
+	if tc.ExpectedTier != "" && tc.ExpectTier != "" && !strings.EqualFold(tc.ExpectedTier, tc.ExpectTier) {
+		return "", fmt.Errorf("conflicting tiers: expected_tier=%q vs expect_tier=%q", tc.ExpectedTier, tc.ExpectTier)
+	}
+	if tc.ExpectTier != "" {
+		return tc.ExpectTier, nil
+	}
+	return tc.ExpectedTier, nil
+}
+
+// expectedReasons returns all substring assertions (legacy and README style).
+func expectedReasons(tc TestCase) []string {
+	var out []string
+	if tc.ExpectedReason != "" {
+		out = append(out, tc.ExpectedReason)
+	}
+	if tc.ExpectReasonContains != "" && tc.ExpectReasonContains != tc.ExpectedReason {
+		out = append(out, tc.ExpectReasonContains)
+	}
+	return out
 }
 
 type TestResult struct {
@@ -192,26 +252,35 @@ func RunTests(ctx context.Context, testFilePath, overridePolicy string, verbose 
 			res.Error = fmt.Sprintf("evaluation error: %v", err)
 		} else {
 			res.ProofTree = expl.String()
-			expectHalt := strings.EqualFold(tc.Expect, "halt") || strings.EqualFold(tc.Expect, "deny")
+			expectHalt, expectErr := resolveExpectation(tc)
+			tierWant, tierErr := expectedTier(tc)
 
-			if expectHalt {
+			switch {
+			case expectErr != nil:
+				res.Passed = false
+				res.Error = expectErr.Error()
+			case tierErr != nil:
+				res.Passed = false
+				res.Error = tierErr.Error()
+			case expectHalt:
 				if !expl.Outcome {
 					res.Passed = false
 					res.Error = "expected halt rule to fire, but query produced no derivations (action allowed)"
 				} else {
 					res.Passed = true
-					// Verify expected reason substring if specified
-					if tc.ExpectedReason != "" && !strings.Contains(expl.String(), tc.ExpectedReason) {
-						res.Passed = false
-						res.Error = fmt.Sprintf("expected reason %q not found in derivations:\n%s", tc.ExpectedReason, expl.String())
+					for _, reasonWant := range expectedReasons(tc) {
+						if !strings.Contains(expl.String(), reasonWant) {
+							res.Passed = false
+							res.Error = fmt.Sprintf("expected reason %q not found in derivations:\n%s", reasonWant, expl.String())
+							break
+						}
 					}
-					// Verify expected tier if specified
-					if tc.ExpectedTier != "" && !strings.Contains(expl.String(), tc.ExpectedTier) {
+					if res.Passed && tierWant != "" && !strings.Contains(expl.String(), tierWant) {
 						res.Passed = false
-						res.Error = fmt.Sprintf("expected tier %q not found in derivations:\n%s", tc.ExpectedTier, expl.String())
+						res.Error = fmt.Sprintf("expected tier %q not found in derivations:\n%s", tierWant, expl.String())
 					}
 				}
-			} else { // expect allow
+			default: // expect allow
 				if expl.Outcome {
 					res.Passed = false
 					res.Error = fmt.Sprintf("expected allow, but halt rule derived:\n%s", expl.String())

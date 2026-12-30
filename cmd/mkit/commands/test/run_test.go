@@ -154,3 +154,134 @@ func TestMkitTest_MissingPolicyErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, exitcode.Usage, exitcode.CodeFor(err))
 }
+
+// README documents expect_halt / expect_tier / expect_reason_contains.
+// Those fixture fields must be honored (not ignored and treated as allow).
+const readmeStyleSuite = `
+policy: "policy.mg"
+tests:
+  - name: "unapproved refund over limit is halted"
+    action: "refund"
+    facts:
+      - 'amount("Req", 1500)'
+    expect_halt: true
+    expect_tier: "T1"
+    expect_reason_contains: "high_value_refund_requires_manager"
+
+  - name: "approved refund is allowed"
+    action: "refund"
+    facts:
+      - 'amount("Req", 1500)'
+      - 'manager_approval("Req", "alice")'
+    expect_halt: false
+`
+
+func TestMkitTest_ReadmeFixtureSyntaxHonored(t *testing.T) {
+	suitePath := setupFixture(t, samplePolicy, readmeStyleSuite)
+
+	var stdout, stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	err := RunTests(context.Background(), suitePath, "", false, "text", cmd)
+	require.NoError(t, err, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), "PASS: 2/2 tests passed")
+}
+
+// A README-style expect_halt: true fixture whose rule never fires must FAIL;
+// previously expect_halt was ignored, expect defaulted to allow, and the
+// broken fixture passed silently.
+func TestMkitTest_ExpectHaltNoMatchFails(t *testing.T) {
+	suite := `
+policy: "policy.mg"
+tests:
+  - name: "expected block but no rule matched"
+    action: "refund"
+    facts:
+      - 'amount("Req", 500)'
+    expect_halt: true
+    expect_tier: "T1"
+`
+	suitePath := setupFixture(t, samplePolicy, suite)
+
+	var stdout, stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	err := RunTests(context.Background(), suitePath, "", false, "text", cmd)
+	require.Error(t, err)
+	assert.Equal(t, exitcode.PolicyDeny, exitcode.CodeFor(err))
+	assert.Contains(t, stderr.String(), "expected halt rule to fire, but query produced no derivations")
+	assert.Contains(t, stderr.String(), "FAIL: 1/1 tests failed")
+}
+
+func TestMkitTest_ExpectTierMismatchFails(t *testing.T) {
+	suite := `
+policy: "policy.mg"
+tests:
+  - name: "wrong tier"
+    action: "refund"
+    facts:
+      - 'amount("Req", 1500)'
+    expect_halt: true
+    expect_tier: "T3"
+`
+	suitePath := setupFixture(t, samplePolicy, suite)
+
+	var stdout, stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	err := RunTests(context.Background(), suitePath, "", false, "text", cmd)
+	require.Error(t, err)
+	assert.Contains(t, stderr.String(), `expected tier "T3" not found in derivations`)
+}
+
+func TestMkitTest_MissingOrInvalidAssertionFails(t *testing.T) {
+	for name, suite := range map[string]string{
+		"missing": `
+policy: "policy.mg"
+tests:
+  - name: "no assertion"
+    action: "refund"
+    facts:
+      - 'amount("Req", 500)'
+`,
+		"invalid": `
+policy: "policy.mg"
+tests:
+  - name: "bad expect value"
+    action: "refund"
+    facts:
+      - 'amount("Req", 500)'
+    expect: "blocked"
+`,
+		"conflicting": `
+policy: "policy.mg"
+tests:
+  - name: "conflict"
+    action: "refund"
+    facts:
+      - 'amount("Req", 500)'
+    expect: "allow"
+    expect_halt: true
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			suitePath := setupFixture(t, samplePolicy, suite)
+
+			var stdout, stderr bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+
+			err := RunTests(context.Background(), suitePath, "", false, "text", cmd)
+			require.Error(t, err)
+			assert.Equal(t, exitcode.PolicyDeny, exitcode.CodeFor(err))
+			assert.Contains(t, stderr.String(), "FAIL: 1/1 tests failed")
+		})
+	}
+}
